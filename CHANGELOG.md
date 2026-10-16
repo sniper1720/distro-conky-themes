@@ -1,5 +1,21 @@
 # Changelog
 
+## [1.1.1] - 2026-10-16
+
+### Fixed
+
+- Fix installation failing on Conky 1.25.2 and newer: upstream renamed the
+  22.04 AppImage from
+  `conky-ubuntu-22.04-x86_64-<version>-release.AppImage` to
+  `conky-x86_64-<version>.AppImage`, so the installer kept requesting the old
+  name and the download returned a 404. It now tries the new name first and
+  falls back to the old one that 1.25.1 and earlier still use.
+- Fix checksum verification aborting on Conky 1.25.3 and newer: upstream
+  stopped publishing `.sha256` files alongside each AppImage, leaving the
+  installer nothing to compare against. It now reads the checksum from the
+  GitHub release metadata, and warns instead of aborting when no checksum can
+  be found.
+
 ## [1.1.0] - 2026-09-29
 
 ### Added

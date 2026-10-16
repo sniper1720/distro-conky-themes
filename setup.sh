@@ -258,12 +258,14 @@ CONKY_UPSTREAM_REPO="brndnmtthws/conky"
 #   24.04 -> glibc 2.38, built with clang 18
 # The 22.04 asset runs on the widest range of distributions, so it is the
 # default. Switch to 24.04 only if you would rather require a newer glibc.
+# This value is only used to name the fallback asset for releases before the
+# 1.25.2 rename.
 APPIMAGE_BUILD_BASELINE="22.04"
 
 # glibc floor required by the AppImage built on $APPIMAGE_BUILD_BASELINE,
 # measured from the symbol versions the binary actually imports. Kept next to
 # the baseline so the two cannot drift apart when it is changed.
-APPIMAGE_MINIMUM_GLIBC="2.34"
+APPIMAGE_MINIMUM_GLIBC="2.35"
 
 # Resolve the newest upstream release tag, e.g. v1.25.1.
 resolve_latest_conky() {
@@ -272,6 +274,35 @@ resolve_latest_conky() {
         | grep -oE '"tag_name"[[:space:]]*:[[:space:]]*"v[0-9]+\.[0-9]+\.[0-9]+"' \
         | grep -oE 'v[0-9]+\.[0-9]+\.[0-9]+' \
         | head -1 || true
+}
+
+# Print the sha256 checksum GitHub publishes for one release asset, or nothing
+# if it cannot be read. Upstream stopped shipping a .sha256 file with each
+# AppImage at Conky 1.25.3, so this release metadata is how the installer still
+# checks that the download is intact.
+resolve_asset_digest() {
+    local version="$1" asset="$2"
+    curl -fsSL --max-time 15 \
+        "https://api.github.com/repos/${CONKY_UPSTREAM_REPO}/releases/tags/${version}" 2>/dev/null \
+        | awk -v wanted="$asset" '
+            /"assets": \[/ { in_assets = 1 }
+            in_assets && /^[[:space:]]*"name":/ {
+                line = $0
+                sub(/.*"name"[[:space:]]*:[[:space:]]*"/, "", line)
+                sub(/".*/, "", line)
+                asset_name = line
+            }
+            in_assets && /"digest"[[:space:]]*:[[:space:]]*"/ {
+                line = $0
+                sub(/.*"digest"[[:space:]]*:[[:space:]]*"/, "", line)
+                sub(/".*/, "", line)
+                if (asset_name == wanted) {
+                    sub(/^sha256:/, "", line)
+                    print line
+                    exit
+                }
+            }
+        '
 }
 
 is_musl() {
@@ -457,37 +488,56 @@ install_appimage() {
     if [ -z "$APPIMAGE_VERSION" ] || ! version_gte "${APPIMAGE_VERSION#v}" "$MINIMUM_CONKY_VERSION"; then
         APPIMAGE_VERSION="v$MINIMUM_CONKY_VERSION"
     fi
-    # Upstream names assets after the container they were built in, e.g.
-    # conky-ubuntu-22.04-x86_64-v1.25.1-release.AppImage
-    APPIMAGE_ASSET="conky-ubuntu-${APPIMAGE_BUILD_BASELINE}-x86_64-${APPIMAGE_VERSION}-release.AppImage"
-    APPIMAGE_PATH="$APPIMAGE_DIR_BASE/${APPIMAGE_ASSET}"
     APPIMAGE_DIR="$APPIMAGE_DIR_BASE/conky-${APPIMAGE_VERSION}"
     APPIMAGE_APPDIR="$APPIMAGE_DIR/squashfs-root"
-    APPIMAGE_URL="https://github.com/${CONKY_UPSTREAM_REPO}/releases/download/${APPIMAGE_VERSION}/${APPIMAGE_ASSET}"
 
     mkdir -p "$APPIMAGE_DIR_BASE"
 
-    log "  ${BLUE}Downloading Conky ${APPIMAGE_VERSION} (~30 MB)...${NC}"
-    if ! curl -fL --retry 3 -o "$APPIMAGE_PATH" "$APPIMAGE_URL"; then
+    # Upstream renamed the 22.04 asset at v1.25.2, from the build container
+    # name to the version-only name; both are the same glibc 2.35 binary. Try
+    # the new name first, then the one 1.25.1 uses.
+    local candidate
+    APPIMAGE_ASSET=""
+    for candidate in \
+        "conky-x86_64-${APPIMAGE_VERSION}.AppImage" \
+        "conky-ubuntu-${APPIMAGE_BUILD_BASELINE}-x86_64-${APPIMAGE_VERSION}-release.AppImage"
+    do
+        APPIMAGE_PATH="$APPIMAGE_DIR_BASE/${candidate}"
+        APPIMAGE_URL="https://github.com/${CONKY_UPSTREAM_REPO}/releases/download/${APPIMAGE_VERSION}/${candidate}"
+        log "  ${BLUE}Downloading Conky ${APPIMAGE_VERSION} (~30 MB)...${NC}"
+        if curl -fL --retry 3 -o "$APPIMAGE_PATH" "$APPIMAGE_URL"; then
+            APPIMAGE_ASSET="$candidate"
+            break
+        fi
+        rm -f "$APPIMAGE_PATH"
+    done
+    if [ -z "$APPIMAGE_ASSET" ]; then
         log "  ${RED}[✗] Download failed${NC}"
-        rm -f "$APPIMAGE_PATH" "$APPIMAGE_PATH.sha256"
-        return 1
-    fi
-    if ! curl -fL --retry 3 -o "$APPIMAGE_PATH.sha256" "$APPIMAGE_URL.sha256"; then
-        log "  ${RED}[✗] Checksum download failed${NC}"
         return 1
     fi
 
+    # Prefer the .sha256 sidecar, fall back to the GitHub release metadata,
+    # and warn if neither is available.
     log "  ${BLUE}Verifying checksum...${NC}"
     local expected_sha actual_sha
-    expected_sha=$(awk '{print $1}' "$APPIMAGE_PATH.sha256")
-    actual_sha=$(sha256sum "$APPIMAGE_PATH" | awk '{print $1}')
-    if [ -z "$expected_sha" ] || [ "${expected_sha,,}" != "${actual_sha,,}" ]; then
-        log "  ${RED}[✗] Checksum mismatch${NC}"
-        rm -f "$APPIMAGE_PATH" "$APPIMAGE_PATH.sha256"
-        return 1
+    if curl -fL --retry 3 -o "$APPIMAGE_PATH.sha256" "$APPIMAGE_URL.sha256" 2>/dev/null; then
+        expected_sha=$(awk '{print $1}' "$APPIMAGE_PATH.sha256")
+        rm -f "$APPIMAGE_PATH.sha256"
+    else
+        rm -f "$APPIMAGE_PATH.sha256"
+        expected_sha=$(resolve_asset_digest "$APPIMAGE_VERSION" "$APPIMAGE_ASSET")
     fi
-    log "  ${GREEN}[✓]${NC} Checksum verified"
+    actual_sha=$(sha256sum "$APPIMAGE_PATH" | awk '{print $1}')
+    if [ -n "$expected_sha" ]; then
+        if [ "${expected_sha,,}" != "${actual_sha,,}" ]; then
+            log "  ${RED}[✗] Checksum mismatch${NC}"
+            rm -f "$APPIMAGE_PATH"
+            return 1
+        fi
+        log "  ${GREEN}[✓]${NC} Checksum verified"
+    else
+        log "  ${YELLOW}[!] No upstream checksum available; skipping verification${NC}"
+    fi
 
     chmod +x "$APPIMAGE_PATH"
 
